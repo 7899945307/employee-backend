@@ -1,11 +1,23 @@
+import logging
 import os
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from psycopg import connect
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from werkzeug.utils import secure_filename
+
+import deploykar_queue as queue
+import deploykar_storage as storage
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+# Uploads larger than this are refused before they reach the bucket (Hobby buckets take files up to 10 MB)
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES + 64 * 1024  # room for the multipart envelope
 CORS(app)
 
 SEED_EMPLOYEES = [
@@ -78,6 +90,21 @@ def init_db():
                     location = EXCLUDED.location
                 """,
                 SEED_EMPLOYEES,
+            )
+
+            # Messages the queue consumer has processed (message_id makes redeliveries harmless)
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS queue_events (
+                    id SERIAL PRIMARY KEY,
+                    message_id TEXT NOT NULL UNIQUE,
+                    event_type TEXT NOT NULL,
+                    body JSONB NOT NULL,
+                    received_count INTEGER NOT NULL DEFAULT 1,
+                    sent_at TIMESTAMPTZ,
+                    processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
             )
 
 
@@ -155,6 +182,7 @@ def create_employee():
             employee = cursor.fetchone()
         connection.commit()
 
+    queue.publish_quietly("employee.created", employee)
     return jsonify(employee), 201
 
 
@@ -193,6 +221,7 @@ def update_employee(employee_id):
     if not employee:
         return jsonify({"error": "Employee not found."}), 404
 
+    queue.publish_quietly("employee.updated", employee)
     return jsonify(employee)
 
 
@@ -214,10 +243,173 @@ def delete_employee(employee_id):
     if not deleted:
         return jsonify({"error": "Employee not found."}), 404
 
+    removed_files = 0
+    if storage.configured():
+        try:
+            for file in storage.list_files(files_prefix(employee_id)):
+                storage.delete_file(file["path"])
+                removed_files += 1
+        except storage.StorageError as error:
+            app.logger.warning("files of employee %s not removed: %s", employee_id, error.message)
+
+    queue.publish_quietly("employee.deleted", {"id": employee_id, "files_removed": removed_files})
     return jsonify({"message": "Employee deleted successfully.", "id": employee_id})
 
 
+# ─── Errors as JSON ──────────────────────────────────────────────────
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+@app.errorhandler(ApiError)
+@app.errorhandler(storage.StorageError)
+@app.errorhandler(queue.QueueError)
+def integration_error(error):
+    status = error.status if 400 <= error.status < 600 else 502
+    return jsonify({"error": error.message}), status
+
+
+@app.errorhandler(413)
+def too_large(_error):
+    return jsonify({"error": f"Files can be at most {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."}), 413
+
+
+# ─── Integrations: what DeployKar has connected to this backend ──────
+
+
+@app.get("/api/integrations")
+def integrations():
+    return jsonify({
+        "storage": {"connected": storage.configured(), "bucket": storage.bucket_name(),
+                    "max_upload_bytes": MAX_UPLOAD_BYTES},
+        "queue": {"connected": queue.configured(), "queue": queue.queue_name(),
+                  "consumer_running": consumer.running, "consumer_error": consumer.last_error,
+                  "handled": consumer.handled},
+    })
+
+
+# ─── Employee files, kept in the DeployKar storage bucket ────────────
+
+
+def files_prefix(employee_id):
+    return f"employees/{employee_id}/"
+
+
+def require_employee(employee_id):
+    if not fetch_employee(employee_id):
+        raise ApiError(404, "Employee not found.")
+
+
+@app.get("/api/employees/<int:employee_id>/files")
+def list_employee_files(employee_id):
+    require_employee(employee_id)
+    prefix = files_prefix(employee_id)
+    files = storage.list_files(prefix)
+    return jsonify([
+        {"name": f["path"][len(prefix):], "size": f["size"], "content_type": f.get("content_type"),
+         "uploaded_at": f.get("uploaded_at")}
+        for f in sorted(files, key=lambda f: f.get("uploaded_at") or "", reverse=True)
+    ])
+
+
+@app.post("/api/employees/<int:employee_id>/files")
+def upload_employee_file(employee_id):
+    require_employee(employee_id)
+    upload = request.files.get("file")
+    if not upload or not upload.filename:
+        return jsonify({"error": "Choose a file to upload."}), 400
+    name = secure_filename(upload.filename) or "file"
+    data = upload.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        return too_large(None)
+    saved = storage.put_file(files_prefix(employee_id) + name, data, upload.mimetype)
+    queue.publish_quietly("employee.file_uploaded", {"employee_id": employee_id, "name": name, "size": saved["size"]})
+    return jsonify({"name": name, "size": saved["size"], "content_type": upload.mimetype}), 201
+
+
+@app.get("/api/employees/<int:employee_id>/files/<path:name>/link")
+def employee_file_link(employee_id, name):
+    require_employee(employee_id)
+    return jsonify(storage.share_link(files_prefix(employee_id) + name, expires_in=3600))
+
+
+@app.delete("/api/employees/<int:employee_id>/files/<path:name>")
+def delete_employee_file(employee_id, name):
+    require_employee(employee_id)
+    storage.delete_file(files_prefix(employee_id) + name)
+    queue.publish_quietly("employee.file_deleted", {"employee_id": employee_id, "name": name})
+    return jsonify({"message": "File deleted.", "name": name})
+
+
+# ─── Message queue: publish, and what the consumer has processed ─────
+
+
+def save_event(message):
+    """The consumer's handler: record each message once (standard queues can deliver one twice)."""
+    body = message["body"]
+    event_type = body.get("type", "message") if isinstance(body, dict) else "message"
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO queue_events (message_id, event_type, body, received_count, sent_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (message_id) DO UPDATE SET received_count = EXCLUDED.received_count
+                """,
+                (message["id"], str(event_type)[:100], Jsonb(body), message.get("received_count", 1),
+                 message.get("sent_at")),
+            )
+        connection.commit()
+
+
+consumer = queue.Consumer(save_event)
+
+
+@app.post("/api/queue/messages")
+def publish_message():
+    payload = request.get_json(silent=True) or {}
+    text = str(payload.get("text", "")).strip()
+    if not text:
+        return jsonify({"error": "Write a message to send."}), 400
+    message_id = queue.publish("custom.message", {"text": text[:2000]}, source="employee-frontend")
+    return jsonify({"id": message_id}), 201
+
+
+@app.get("/api/queue/events")
+def queue_events():
+    limit = max(1, min(request.args.get("limit", 20, type=int), 100))
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT message_id, event_type, body, received_count, sent_at, processed_at
+                FROM queue_events
+                ORDER BY processed_at DESC, id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = cursor.fetchall()
+    return jsonify([
+        {**row, "sent_at": row["sent_at"].isoformat() if row["sent_at"] else None,
+         "processed_at": row["processed_at"].isoformat()}
+        for row in rows
+    ])
+
+
+@app.get("/api/queue/stats")
+def queue_stats():
+    return jsonify(queue.stats())
+
+
 init_db()
+if os.getenv("QUEUE_CONSUMER", "on") != "off":
+    consumer.start()
 
 
 if __name__ == "__main__":

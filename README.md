@@ -22,6 +22,24 @@ The API runs on `http://localhost:4000`.
 - `PUT /api/employees/:id`
 - `DELETE /api/employees/:id`
 
+- `GET /api/employees/:id/files`, `POST /api/employees/:id/files` (multipart field `file`)
+- `GET /api/employees/:id/files/:name/link` (a link that opens the file for an hour), `DELETE /api/employees/:id/files/:name`
+- `POST /api/queue/messages` (`{"text": "…"}`), `GET /api/queue/events`, `GET /api/queue/stats`
+- `GET /api/integrations` (whether a bucket and a queue are connected)
+
+## DeployKar storage bucket and message queue
+
+On the DeployKar canvas, wire a storage bucket and a queue to this backend and keep the suggested
+variable names, then restart it:
+
+- `DEPLOYKAR_STORAGE_URL`, `DEPLOYKAR_STORAGE_TOKEN`: employee files are stored under `employees/<id>/`
+- `DEPLOYKAR_QUEUE_URL`, `DEPLOYKAR_QUEUE_TOKEN`: adding, editing or deleting an employee and uploading
+  or deleting a file each publish a message; a consumer thread in the backend receives them, records
+  them in the `queue_events` table and acknowledges them
+
+Both are optional: without them the employee API works as before. `MAX_UPLOAD_BYTES` (default 10 MB)
+caps uploads, and `QUEUE_CONSUMER=off` stops the consumer thread.
+
 ## Database
 
 - Backend reads employees from Postgres using `DATABASE_URL`
