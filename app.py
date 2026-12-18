@@ -8,6 +8,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from werkzeug.utils import secure_filename
 
+import deploykar_cache as cache
 import deploykar_queue as queue
 import deploykar_storage as storage
 
@@ -143,17 +144,42 @@ def validate_employee_payload(payload):
     return None
 
 
+# ─── Cache keys (read through the DeployKar Cache when one is wired) ─
+
+
+def list_key():
+    return "employees:all"
+
+
+def employee_key(employee_id):
+    return f"employees:{employee_id}"
+
+
+def files_key(employee_id):
+    return f"employees:{employee_id}:files"
+
+
+def with_cache_header(response, status):
+    response.headers["X-Cache"] = status
+    return response
+
+
+def cached_employee(employee_id):
+    return cache.cached(employee_key(employee_id), lambda: fetch_employee(employee_id))
+
+
 @app.get("/api/employees")
 def get_employees():
-    return jsonify(fetch_employees())
+    employees, status = cache.cached(list_key(), fetch_employees)
+    return with_cache_header(jsonify(employees), status)
 
 
 @app.get("/api/employees/<int:employee_id>")
 def get_employee(employee_id):
-    employee = fetch_employee(employee_id)
+    employee, status = cached_employee(employee_id)
     if not employee:
         return jsonify({"error": "Employee not found."}), 404
-    return jsonify(employee)
+    return with_cache_header(jsonify(employee), status)
 
 
 @app.post("/api/employees")
@@ -182,6 +208,7 @@ def create_employee():
             employee = cursor.fetchone()
         connection.commit()
 
+    cache.delete(list_key())
     queue.publish_quietly("employee.created", employee)
     return jsonify(employee), 201
 
@@ -221,6 +248,7 @@ def update_employee(employee_id):
     if not employee:
         return jsonify({"error": "Employee not found."}), 404
 
+    cache.delete(list_key(), employee_key(employee_id))
     queue.publish_quietly("employee.updated", employee)
     return jsonify(employee)
 
@@ -243,6 +271,7 @@ def delete_employee(employee_id):
     if not deleted:
         return jsonify({"error": "Employee not found."}), 404
 
+    cache.delete(list_key(), employee_key(employee_id), files_key(employee_id))
     removed_files = 0
     if storage.configured():
         try:
@@ -290,6 +319,7 @@ def integrations():
         "queue": {"connected": queue.configured(), "queue": queue.queue_name(),
                   "consumer_running": consumer.running, "consumer_error": consumer.last_error,
                   "handled": consumer.handled},
+        "cache": {"connected": cache.configured(), "host": cache.host(), "ttl_seconds": cache.TTL_SECONDS},
     })
 
 
@@ -301,7 +331,7 @@ def files_prefix(employee_id):
 
 
 def require_employee(employee_id):
-    if not fetch_employee(employee_id):
+    if not cached_employee(employee_id)[0]:
         raise ApiError(404, "Employee not found.")
 
 
@@ -309,12 +339,17 @@ def require_employee(employee_id):
 def list_employee_files(employee_id):
     require_employee(employee_id)
     prefix = files_prefix(employee_id)
-    files = storage.list_files(prefix)
-    return jsonify([
-        {"name": f["path"][len(prefix):], "size": f["size"], "content_type": f.get("content_type"),
-         "uploaded_at": f.get("uploaded_at")}
-        for f in sorted(files, key=lambda f: f.get("uploaded_at") or "", reverse=True)
-    ])
+
+    def load():
+        files = storage.list_files(prefix)
+        return [
+            {"name": f["path"][len(prefix):], "size": f["size"], "content_type": f.get("content_type"),
+             "uploaded_at": f.get("uploaded_at")}
+            for f in sorted(files, key=lambda f: f.get("uploaded_at") or "", reverse=True)
+        ]
+
+    files, status = cache.cached(files_key(employee_id), load)
+    return with_cache_header(jsonify(files), status)
 
 
 @app.post("/api/employees/<int:employee_id>/files")
@@ -328,6 +363,7 @@ def upload_employee_file(employee_id):
     if len(data) > MAX_UPLOAD_BYTES:
         return too_large(None)
     saved = storage.put_file(files_prefix(employee_id) + name, data, upload.mimetype)
+    cache.delete(files_key(employee_id))
     queue.publish_quietly("employee.file_uploaded", {"employee_id": employee_id, "name": name, "size": saved["size"]})
     return jsonify({"name": name, "size": saved["size"], "content_type": upload.mimetype}), 201
 
@@ -342,6 +378,7 @@ def employee_file_link(employee_id, name):
 def delete_employee_file(employee_id, name):
     require_employee(employee_id)
     storage.delete_file(files_prefix(employee_id) + name)
+    cache.delete(files_key(employee_id))
     queue.publish_quietly("employee.file_deleted", {"employee_id": employee_id, "name": name})
     return jsonify({"message": "File deleted.", "name": name})
 
@@ -407,7 +444,26 @@ def queue_stats():
     return jsonify(queue.stats())
 
 
+# ─── Cache: what it holds and how well it is doing ───────────────────
+
+
+@app.get("/api/cache/stats")
+def cache_stats():
+    return jsonify(cache.stats())
+
+
+@app.delete("/api/cache")
+def clear_cache():
+    if not cache.configured():
+        return jsonify({"error": "No Cache is connected. Wire a Cache to this backend in DeployKar and restart it."}), 503
+    return jsonify({"message": "Cache cleared.", "keys_removed": cache.clear()})
+
+
 init_db()
+try:  # startup reseeds rows and a new release may change what is cached: start from a clean cache
+    cache.clear()
+except Exception as error:  # noqa: BLE001 - a missing or slow cache must not stop the app starting
+    app.logger.warning("cache not cleared at startup: %s", error)
 if os.getenv("QUEUE_CONSUMER", "on") != "off":
     consumer.start()
 

@@ -25,7 +25,8 @@ The API runs on `http://localhost:4000`.
 - `GET /api/employees/:id/files`, `POST /api/employees/:id/files` (multipart field `file`)
 - `GET /api/employees/:id/files/:name/link` (a link that opens the file for an hour), `DELETE /api/employees/:id/files/:name`
 - `POST /api/queue/messages` (`{"text": "…"}`), `GET /api/queue/events`, `GET /api/queue/stats`
-- `GET /api/integrations` (whether a bucket and a queue are connected)
+- `GET /api/integrations` (whether a bucket, a queue and a Cache are connected)
+- `GET /api/cache/stats` (hits, misses, hit rate, memory used), `DELETE /api/cache` (removes this app's cached keys)
 
 ## DeployKar storage bucket and message queue
 
@@ -39,6 +40,21 @@ variable names, then restart it:
 
 Both are optional: without them the employee API works as before. `MAX_UPLOAD_BYTES` (default 10 MB)
 caps uploads, and `QUEUE_CONSUMER=off` stops the consumer thread.
+
+## DeployKar Cache (Redis-compatible)
+
+Wire a Cache to this backend on the DeployKar canvas and keep the suggested variable name `REDIS_URL`
+(`rediss://…`, TLS), then restart it. Reads then go through the Cache:
+
+- `GET /api/employees`, `GET /api/employees/:id` and `GET /api/employees/:id/files` are cached for
+  `CACHE_TTL_SECONDS` (default 300). The `X-Cache` response header says `HIT`, `MISS` or `OFF`.
+- Adding, editing or deleting an employee, and uploading or deleting a file, remove the cached copies
+  it changes, so the next read comes from Postgres. Keys start with `CACHE_KEY_PREFIX`
+  (default `employee-backend:`), and the app clears its own keys when it starts.
+- The Cache is optional and never takes the API down: if it is not wired, full or not answering
+  (`CACHE_TIMEOUT_SECONDS`, default 0.5), requests read Postgres and the Cache is tried again after
+  `CACHE_RETRY_SECONDS` (default 30). Keys a write could not remove meanwhile are cleared before the
+  Cache is used again.
 
 ## Database
 
